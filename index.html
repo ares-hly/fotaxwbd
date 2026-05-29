@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>FOTA 固件远程升级 - 巴法云版</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background: #f5f5f5;
+            margin: 0;
+            padding: 20px;
+        }
+        .container {
+            max-width: 500px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 24px;
+            padding: 24px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        }
+        h2 {
+            text-align: center;
+            margin-top: 0;
+            margin-bottom: 24px;
+            font-size: 24px;
+            color: #333;
+        }
+        .file-area {
+            margin-bottom: 16px;
+        }
+        input[type="file"] {
+            width: 100%;
+            padding: 12px;
+            border: 1px solid #ddd;
+            border-radius: 12px;
+            font-size: 16px;
+            background: #fafafa;
+        }
+        .file-info {
+            font-size: 14px;
+            color: #666;
+            margin-top: 8px;
+        }
+        button {
+            width: 100%;
+            background-color: #007aff;
+            color: white;
+            border: none;
+            padding: 14px;
+            border-radius: 12px;
+            font-size: 18px;
+            font-weight: 600;
+            margin-top: 8px;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        button:disabled {
+            background-color: #aaa;
+            cursor: not-allowed;
+        }
+        .status {
+            margin-top: 24px;
+            padding: 16px;
+            border-radius: 12px;
+            background: #f8f9fa;
+            font-size: 14px;
+            word-break: break-all;
+            white-space: pre-wrap;
+            line-height: 1.4;
+        }
+        .success {
+            background: #d4edda;
+            color: #155724;
+            border-left: 4px solid #28a745;
+        }
+        .error {
+            background: #f8d7da;
+            color: #721c24;
+            border-left: 4px solid #dc3545;
+        }
+        .loading {
+            background: #fff3cd;
+            color: #856404;
+            border-left: 4px solid #ffc107;
+        }
+        hr {
+            margin: 20px 0;
+            border: 0;
+            border-top: 1px solid #eee;
+        }
+        .note {
+            font-size: 12px;
+            color: #888;
+            text-align: center;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h2>🚀 固件远程升级 (巴法云)</h2>
+    <div class="file-area">
+        <input type="file" id="fileInput" accept=".bin,.hex">
+        <div class="file-info" id="fileInfo"></div>
+    </div>
+    <button id="upgradeBtn">📤 上传并触发升级</button>
+    <div id="status" class="status">等待操作...</div>
+    <hr>
+    <div class="note">
+        设备需连接 MQTT 服务器 mqtt.bemfa.com:9501，订阅主题 <strong>fotaxwbd</strong><br>
+        收到消息后解析 {"url":"..."} 并下载固件烧录。
+    </div>
+</div>
+
+<script>
+    // ====================== 巴法云配置（根据你的截图填写） ======================
+    const BEMFA_CONFIG = {
+        topic: 'fotaxwbd',                               // 主题名
+        apiKey: 'cd03681db75b4a4f97812c698783c96d'       // 私钥
+    };
+    // =========================================================================
+
+    /**
+     * 上传固件文件到巴法云，获得永久下载链接
+     * 文档参考：https://bemfa.com/api/upload.html
+     */
+    async function uploadToBemfa(file) {
+        const formData = new FormData();
+        formData.append('file', file);
+        
+        const response = await fetch('https://api.bemfa.com/api/device/upload', {
+            method: 'POST',
+            headers: {
+                // 注意：巴法云要求将私钥放在 Authorization 头中
+                'Authorization': `Bearer ${BEMFA_CONFIG.apiKey}`
+            },
+            body: formData
+        });
+        
+        const data = await response.json();
+        if (data.code !== 0) {
+            throw new Error(data.message || `上传失败 (code: ${data.code})`);
+        }
+        // data.data.url 即为文件公网下载地址（永久有效）
+        return data.data.url;
+    }
+
+    /**
+     * 通过巴法云 HTTP API 向设备发送 MQTT 消息
+     * 设备订阅了主题 fotaxwbd 后会立即收到此消息
+     */
+    async function sendMqttCommand(fileUrl) {
+        const payload = JSON.stringify({ url: fileUrl });
+        const response = await fetch('https://api.bemfa.com/api/device/v1/data/1/', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${BEMFA_CONFIG.apiKey}`
+            },
+            body: JSON.stringify({
+                topic: BEMFA_CONFIG.topic,
+                msg: payload,
+                type: 1   // type=1 为普通消息（不保留离线消息）
+            })
+        });
+        
+        const data = await response.json();
+        if (data.code !== 0) {
+            throw new Error(data.message || `发送指令失败 (code: ${data.code})`);
+        }
+        return data;
+    }
+
+    // 页面元素
+    const fileInput = document.getElementById('fileInput');
+    const upgradeBtn = document.getElementById('upgradeBtn');
+    const statusDiv = document.getElementById('status');
+    const fileInfoDiv = document.getElementById('fileInfo');
+
+    // 显示文件信息
+    fileInput.addEventListener('change', () => {
+        const file = fileInput.files[0];
+        if (file) {
+            fileInfoDiv.innerHTML = `📁 已选择: ${file.name} (${(file.size / 1024).toFixed(2)} KB)`;
+        } else {
+            fileInfoDiv.innerHTML = '';
+        }
+    });
+
+    // 主流程
+    upgradeBtn.addEventListener('click', async () => {
+        const file = fileInput.files[0];
+        if (!file) {
+            alert('请先选择固件文件（.bin 或 .hex）');
+            return;
+        }
+        if (file.size > 50 * 1024 * 1024) {
+            alert('文件不能超过 50MB');
+            return;
+        }
+
+        upgradeBtn.disabled = true;
+        statusDiv.innerHTML = '⏳ 正在上传固件到巴法云...';
+        statusDiv.className = 'status loading';
+
+        try {
+            // 1. 上传固件，获得下载链接
+            const fileUrl = await uploadToBemfa(file);
+            console.log('上传成功，下载地址:', fileUrl);
+            statusDiv.innerHTML = `✅ 上传成功！<br>📎 固件地址: ${fileUrl}<br>🚀 正在发送升级指令...`;
+
+            // 2. 通过 MQTT 发送指令
+            await sendMqttCommand(fileUrl);
+            statusDiv.innerHTML = `🎉 升级指令已发送！<br>设备收到后将开始烧录。`;
+            statusDiv.className = 'status success';
+        } catch (err) {
+            console.error(err);
+            statusDiv.innerHTML = `❌ 操作失败: ${err.message}`;
+            statusDiv.className = 'status error';
+        } finally {
+            upgradeBtn.disabled = false;
+        }
+    });
+</script>
+</body>
+</html>
